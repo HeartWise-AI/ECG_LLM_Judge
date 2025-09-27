@@ -1,7 +1,9 @@
 # Output files
 output/
-*.json
-*.csv
+
+# Data result files (but allow config JSONs)
+/output/*.json
+/output/*.csv
 *.parquet
 
 # Environment

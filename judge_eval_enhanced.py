@@ -139,6 +139,9 @@ def _compute_continuous_metrics(preds: List[float], gts: List[float]) -> Optiona
         "mae_std": float(errors.std(ddof=0))
     }
 
+    pearson = _pearson_corr(preds_arr, gts_arr)
+    metrics["pearson"] = pearson if pearson is None else float(pearson)
+
     spearman = _spearman_corr(preds_arr, gts_arr)
     metrics["spearman"] = spearman if spearman is None else float(spearman)
 
@@ -543,13 +546,15 @@ def print_summary(aggregates: Dict[str, Any], verbose: bool = False):
             for field, metrics in cont_metrics.items():
                 mae = metrics.get('mae')
                 mae_std = metrics.get('mae_std')
+                pearson = metrics.get('pearson')
                 spearman = metrics.get('spearman')
                 icc = metrics.get('icc')
                 mae_str = f"{mae:.3f}" if mae is not None else "n/a"
                 mae_std_str = f"{mae_std:.3f}" if mae_std is not None else "n/a"
+                pearson_str = f"{pearson:.3f}" if pearson is not None else "n/a"
                 spearman_str = f"{spearman:.3f}" if spearman is not None else "n/a"
                 icc_str = f"{icc:.3f}" if icc is not None else "n/a"
-                print(f"  {field:<22} → MAE {mae_str} ± {mae_std_str} | Spearman {spearman_str} | ICC {icc_str}")
+                print(f"  {field:<22} → MAE {mae_str} ± {mae_std_str} | Pearson {pearson_str} | Spearman {spearman_str} | ICC {icc_str}")
 
     if verbose:
         print("\nDetailed Statistics:")
@@ -567,13 +572,15 @@ def print_summary(aggregates: Dict[str, Any], verbose: bool = False):
                 for field, metrics in cont_metrics.items():
                     mae = metrics.get('mae')
                     mae_std = metrics.get('mae_std')
+                    pearson = metrics.get('pearson')
                     spearman = metrics.get('spearman')
                     icc = metrics.get('icc')
                     mae_str = f"{mae:.4f}" if mae is not None else "n/a"
                     mae_std_str = f"{mae_std:.4f}" if mae_std is not None else "n/a"
+                    pearson_str = f"{pearson:.4f}" if pearson is not None else "n/a"
                     spearman_str = f"{spearman:.4f}" if spearman is not None else "n/a"
                     icc_str = f"{icc:.4f}" if icc is not None else "n/a"
-                    print(f"    - {field}: MAE {mae_str} ± {mae_std_str}, Spearman {spearman_str}, ICC {icc_str}")
+                    print(f"    - {field}: MAE {mae_str} ± {mae_std_str}, Pearson {pearson_str}, Spearman {spearman_str}, ICC {icc_str}")
 
 def main():
     """Main execution function."""

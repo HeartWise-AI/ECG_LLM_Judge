@@ -10,7 +10,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Callable
 import pandas as pd
 import numpy as np
 
@@ -214,6 +214,11 @@ Examples:
         action="store_true",
         help="Enable verbose output"
     )
+    parser.add_argument(
+        "--checkpoint-interval",
+        type=int,
+        help="Save partial outputs after every N processed examples (default: disabled)"
+    )
 
     return parser.parse_args()
 
@@ -290,8 +295,13 @@ def filter_by_categories(records: List[Dict[str, Any]], categories: Optional[Lis
 
     return filtered_records
 
-def evaluate_records(records: List[Dict[str, Any]], verbose: bool = False) -> Dict[str, Any]:
-    """Evaluate all records using appropriate judges."""
+def evaluate_records(
+    records: List[Dict[str, Any]],
+    verbose: bool = False,
+    checkpoint_interval: Optional[int] = None,
+    checkpoint_callback: Optional[Callable[[Dict[str, Any], int], None]] = None
+) -> Dict[str, Any]:
+    """Evaluate all records using appropriate judges, with optional checkpointing."""
     category_judge_map = get_category_judge_mapping()
 
     # Initialize results
@@ -371,6 +381,22 @@ def evaluate_records(records: List[Dict[str, Any]], verbose: bool = False) -> Di
         if prompt_category not in per_category_scores:
             per_category_scores[prompt_category] = []
         per_category_scores[prompt_category].append(overall_score)
+
+        # Save checkpoint if requested
+        processed = i + 1
+        if (
+            checkpoint_interval
+            and checkpoint_interval > 0
+            and checkpoint_callback
+            and processed % checkpoint_interval == 0
+        ):
+            checkpoint_results = {
+                'per_example_verdicts': per_example_verdicts.copy(),
+                'per_category_scores': {
+                    cat: scores.copy() for cat, scores in per_category_scores.items()
+                }
+            }
+            checkpoint_callback(checkpoint_results, processed)
 
     return {
         'per_example_verdicts': per_example_verdicts,
@@ -595,8 +621,23 @@ def main():
     # Filter by categories if specified
     records = filter_by_categories(records, args.categories, args.verbose)
 
+    checkpoint_interval = (
+        args.checkpoint_interval if args.checkpoint_interval and args.checkpoint_interval > 0 else None
+    )
+
+    def checkpoint_callback(partial_results: Dict[str, Any], processed: int) -> None:
+        partial_aggregates = aggregate_results(partial_results)
+        save_results(partial_results, partial_aggregates, args.output, args.verbose)
+        if args.verbose:
+            print(f"Checkpoint saved after {processed} examples")
+
     # Evaluate
-    results = evaluate_records(records, args.verbose)
+    results = evaluate_records(
+        records,
+        verbose=args.verbose,
+        checkpoint_interval=checkpoint_interval,
+        checkpoint_callback=checkpoint_callback if checkpoint_interval else None
+    )
 
     # Aggregate results
     aggregates = aggregate_results(results)

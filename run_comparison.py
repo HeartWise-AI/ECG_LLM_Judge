@@ -69,7 +69,8 @@ def run_evaluation(
     parquet_path: Path,
     output_dir: Path,
     sample_size: Optional[int] = None,
-    verbose: bool = False
+    verbose: bool = False,
+    checkpoint_interval: Optional[int] = None
 ) -> Tuple[Path, int]:
     """
     Run judge evaluation on a single JSON file.
@@ -94,6 +95,9 @@ def run_evaluation(
 
     if verbose:
         cmd.append("--verbose")
+
+    if checkpoint_interval:
+        cmd.extend(["--checkpoint-interval", str(checkpoint_interval)])
 
     print(f"\n{'='*80}")
     print(f"Evaluating: {json_path.name}")
@@ -382,6 +386,11 @@ Examples:
         action="store_true",
         help="Enable verbose output"
     )
+    parser.add_argument(
+        "--checkpoint-interval",
+        type=int,
+        help="Save partial evaluation outputs after every N examples (default: disabled)"
+    )
 
     return parser.parse_args()
 
@@ -431,7 +440,8 @@ def main():
                 parquet_path,
                 output_dir,
                 sample_size=args.sample,
-                verbose=args.verbose
+                verbose=args.verbose,
+                checkpoint_interval=args.checkpoint_interval
             )
 
             if return_code != 0:

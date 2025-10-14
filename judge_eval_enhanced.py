@@ -28,6 +28,23 @@ from judges import registry, aggregate_scores
 
 
 _NUMERIC_PATTERN = re.compile(r"-?\d+(?:\.\d+)?")
+_LVEF_PROMPT_PATTERN = re.compile(
+    r"\b(lvef|left\s+ventricular\s+ejection\s+fraction|ejection\s+fraction)\b",
+    re.IGNORECASE
+)
+_INTERVAL_PROMPT_PATTERNS = [
+    re.compile(r"\bheart\s*rate\b", re.IGNORECASE),
+    re.compile(r"\bhr\b", re.IGNORECASE),
+    re.compile(r"\bpulse\s*rate\b", re.IGNORECASE),
+    re.compile(r"\bpr\s*interval\b", re.IGNORECASE),
+    re.compile(r"\bqt\s*interval\b", re.IGNORECASE),
+    re.compile(r"\bqtc\b", re.IGNORECASE),
+    re.compile(r"\bqtc\s*interval\b", re.IGNORECASE)
+]
+_RUN_DIR_PATTERN = re.compile(
+    r"^(?P<prefix>[a-z0-9]+)_(?P<date>\d{8})(?:-(?P<time>\d{6}))?$",
+    re.IGNORECASE
+)
 
 
 def _to_float(value: Any) -> Optional[float]:
@@ -150,6 +167,93 @@ def _compute_continuous_metrics(preds: List[float], gts: List[float]) -> Optiona
 
     return metrics
 
+def _collect_record_text(record: Dict[str, Any], keys: Optional[List[str]] = None) -> str:
+    """Collect text fields from a record for heuristic judge selection."""
+    if keys is None:
+        keys = ["prompt", "question", "Question", "Prompt"]
+    parts: List[str] = []
+    for key in keys:
+        value = record.get(key)
+        if isinstance(value, str):
+            parts.append(value)
+    return " ".join(parts)
+
+def _requires_lvef_judge(record: Dict[str, Any]) -> bool:
+    """Determine if the LVEF judge should run based on prompt text."""
+    text = _collect_record_text(record)
+    return bool(text and _LVEF_PROMPT_PATTERN.search(text))
+
+def _requires_interval_judge(record: Dict[str, Any]) -> bool:
+    """Determine if the interval judge should run based on prompt text."""
+    text = _collect_record_text(record)
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in _INTERVAL_PROMPT_PATTERNS)
+
+def _extract_run_metadata(json_path: str) -> Dict[str, Any]:
+    """Extract run metadata (run_id, date, time, epoch) from the json path."""
+    metadata: Dict[str, Any] = {
+        "json_path": json_path
+    }
+
+    path = Path(json_path)
+    metadata["json_basename"] = path.name
+
+    run_dir_name = path.parent.name
+    metadata["run_folder"] = run_dir_name
+    match = _RUN_DIR_PATTERN.match(run_dir_name)
+    if match:
+        prefix = match.group("prefix")
+        run_date = match.group("date")
+        run_time = match.group("time")
+        if prefix and run_date:
+            metadata["run_id"] = f"{prefix}_{run_date}"
+        if run_date:
+            metadata["run_date"] = run_date
+        if run_time:
+            metadata["run_time"] = run_time
+
+    epoch_match = re.search(r"epoch[_-](\d+)", path.stem, re.IGNORECASE)
+    if epoch_match:
+        try:
+            metadata["epoch"] = int(epoch_match.group(1))
+        except (TypeError, ValueError):
+            metadata["epoch"] = epoch_match.group(1)
+
+    return metadata
+
+def _augment_output_path(output_path: str, run_metadata: Dict[str, Any]) -> str:
+    """Append run metadata to the output filename if available."""
+    if not output_path:
+        return output_path
+
+    if not run_metadata:
+        return output_path
+
+    path = Path(output_path)
+    stem = path.stem
+    suffix = path.suffix or ""
+
+    tokens = [stem]
+    appended = False
+
+    run_id = run_metadata.get("run_id")
+    run_date = run_metadata.get("run_date")
+
+    if run_id and run_id not in stem:
+        tokens.append(run_id)
+        appended = True
+
+    if run_date and run_date not in stem:
+        tokens.append(run_date)
+        appended = True
+
+    if not appended:
+        return str(path)
+
+    new_stem = "_".join(tokens)
+    return str(path.with_name(new_stem + suffix))
+
 def parse_arguments():
     """Parse command line arguments."""
     parser = argparse.ArgumentParser(
@@ -252,6 +356,17 @@ def load_and_merge_data(json_path: str, parquet_path: str, verbose: bool = False
     if verbose:
         print(f"Successfully matched {matched_count}/{len(merged_records)} records")
 
+    total_records = len(merged_records)
+    if total_records == 0:
+        raise RuntimeError("No records were produced during merge; aborting evaluation.")
+
+    match_ratio = matched_count / total_records
+    if match_ratio < 0.9:
+        raise RuntimeError(
+            f"Insufficient matched records: {matched_count}/{total_records} "
+            f"({match_ratio:.1%}). Require at least 90% matches to proceed."
+        )
+
     return merged_records
 
 def sample_data(records: List[Dict[str, Any]], args, verbose: bool = False) -> List[Dict[str, Any]]:
@@ -306,7 +421,8 @@ def evaluate_records(
 
     # Initialize results
     per_example_verdicts = []
-    per_category_scores = {}
+    per_category_scores: Dict[str, List[float]] = {}
+    per_judge_category_scores: Dict[str, List[float]] = {}
 
     if verbose:
         print(f"Evaluating {len(records)} records...")
@@ -319,8 +435,23 @@ def evaluate_records(
         generation = record.get('generation', '')
         ground_truth = record.get('ground_truth', '')
 
-        # Get judges for this category
-        judge_names = category_judge_map.get(prompt_category, ['classification_judge'])
+        # Get judges for this category and add heuristic judges based on prompt text
+        judge_names = list(category_judge_map.get(prompt_category, ['classification_judge']))
+
+        if _requires_lvef_judge(record):
+            judge_names.append('lvef_judge')
+
+        if _requires_interval_judge(record):
+            judge_names.append('ecg_interval_judge')
+
+        # Deduplicate while preserving order
+        seen_judges = set()
+        deduped_judges = []
+        for name in judge_names:
+            if name not in seen_judges:
+                deduped_judges.append(name)
+                seen_judges.add(name)
+        judge_names = deduped_judges
 
         # Evaluate with each judge
         example_verdicts = {}
@@ -382,6 +513,12 @@ def evaluate_records(
             per_category_scores[prompt_category] = []
         per_category_scores[prompt_category].append(overall_score)
 
+        for verdict in example_verdicts.values():
+            verdict_category = verdict.get('category')
+            if not verdict_category:
+                continue
+            per_judge_category_scores.setdefault(verdict_category, []).append(verdict.get('score', 0.0))
+
         # Save checkpoint if requested
         processed = i + 1
         if (
@@ -394,26 +531,31 @@ def evaluate_records(
                 'per_example_verdicts': per_example_verdicts.copy(),
                 'per_category_scores': {
                     cat: scores.copy() for cat, scores in per_category_scores.items()
+                },
+                'per_judge_category_scores': {
+                    cat: scores.copy() for cat, scores in per_judge_category_scores.items()
                 }
             }
             checkpoint_callback(checkpoint_results, processed)
 
     return {
         'per_example_verdicts': per_example_verdicts,
-        'per_category_scores': per_category_scores
+        'per_category_scores': per_category_scores,
+        'per_judge_category_scores': per_judge_category_scores
     }
 
 def aggregate_results(results: Dict[str, Any]) -> Dict[str, Any]:
     """Aggregate results by category and overall, including continuous metrics."""
     per_category_scores = results['per_category_scores']
     per_example_verdicts = results['per_example_verdicts']
+    per_judge_category_scores = results.get('per_judge_category_scores', {})
 
     # Collect continuous values per category/field
     continuous_values: Dict[str, Dict[str, Dict[str, List[float]]]] = {}
     for example in per_example_verdicts:
-        category = example.get('prompt_category', 'unknown')
         verdicts = example.get('verdicts', {})
         for verdict in verdicts.values():
+            verdict_category = verdict.get('category') or example.get('prompt_category', 'unknown')
             diffs = verdict.get('diffs') or {}
             for field, diff in diffs.items():
                 if not isinstance(diff, dict):
@@ -424,7 +566,7 @@ def aggregate_results(results: Dict[str, Any]) -> Dict[str, Any]:
                 gt_val = _to_float(diff.get('gt'))
                 if pred_val is None or gt_val is None:
                     continue
-                category_bucket = continuous_values.setdefault(category, {})
+                category_bucket = continuous_values.setdefault(verdict_category, {})
                 field_bucket = category_bucket.setdefault(field, {'pred': [], 'gt': []})
                 field_bucket['pred'].append(pred_val)
                 field_bucket['gt'].append(gt_val)
@@ -438,7 +580,13 @@ def aggregate_results(results: Dict[str, Any]) -> Dict[str, Any]:
 
     # Calculate per-category aggregates
     category_aggregates: Dict[str, Dict[str, Any]] = {}
-    for category, scores in per_category_scores.items():
+    all_categories = set(per_category_scores.keys()) | set(per_judge_category_scores.keys()) | set(continuous_metrics.keys())
+
+    for category in all_categories:
+        scores = per_category_scores.get(category)
+        if not scores:
+            scores = per_judge_category_scores.get(category, [])
+
         if scores:
             category_stats: Dict[str, Any] = {
                 'count': len(scores),
@@ -450,10 +598,10 @@ def aggregate_results(results: Dict[str, Any]) -> Dict[str, Any]:
         else:
             category_stats = {
                 'count': 0,
-                'mean_score': 0.0,
-                'std_score': 0.0,
-                'min_score': 0.0,
-                'max_score': 0.0
+                'mean_score': None,
+                'std_score': None,
+                'min_score': None,
+                'max_score': None
             }
 
         if category in continuous_metrics:
@@ -465,6 +613,7 @@ def aggregate_results(results: Dict[str, Any]) -> Dict[str, Any]:
     overall_score = aggregate_scores({
         cat: agg['mean_score']
         for cat, agg in category_aggregates.items()
+        if agg['mean_score'] is not None
     })
 
     return {
@@ -526,7 +675,13 @@ def save_enhanced_csv(results: Dict[str, Any], csv_path: str, verbose: bool = Fa
         print(f"CSV shape: {df.shape}")
         print(f"Columns included: {len(df.columns)}")
 
-def save_results(results: Dict[str, Any], aggregates: Dict[str, Any], output_path: str, verbose: bool = False):
+def save_results(
+    results: Dict[str, Any],
+    aggregates: Dict[str, Any],
+    output_path: str,
+    verbose: bool = False,
+    metadata: Optional[Dict[str, Any]] = None
+):
     """Save results to output files."""
     output_dir = Path(output_path).parent
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -534,8 +689,12 @@ def save_results(results: Dict[str, Any], aggregates: Dict[str, Any], output_pat
     # Save full results
     full_results = {
         'aggregates': aggregates,
-        'per_example_verdicts': results['per_example_verdicts']
+        'per_example_verdicts': results['per_example_verdicts'],
+        'per_category_scores': results.get('per_category_scores', {}),
+        'per_judge_category_scores': results.get('per_judge_category_scores', {})
     }
+    if metadata:
+        full_results['metadata'] = metadata
 
     with open(output_path, 'w') as f:
         json.dump(full_results, f, indent=2)
@@ -557,16 +716,41 @@ def save_results(results: Dict[str, Any], aggregates: Dict[str, Any], output_pat
 
 def print_summary(aggregates: Dict[str, Any], verbose: bool = False):
     """Print evaluation summary."""
+    def _fmt(value: Any) -> str:
+        if isinstance(value, (int, float, np.floating, np.integer)):
+            return f"{float(value):.4f}"
+        return "n/a"
+
     print("\n" + "="*60)
     print("EVALUATION SUMMARY")
     print("="*60)
     print(f"Overall Score: {aggregates['overall_score']:.4f}")
     print(f"Total Examples: {aggregates['total_examples']}")
 
+    metadata = aggregates.get('metadata')
+    if isinstance(metadata, dict) and metadata:
+        meta_parts = []
+        run_id = metadata.get('run_id')
+        run_date = metadata.get('run_date')
+        run_time = metadata.get('run_time')
+        epoch = metadata.get('epoch')
+        if run_id:
+            meta_parts.append(f"Run ID: {run_id}")
+        if run_date:
+            meta_parts.append(f"Date: {run_date}")
+        if run_time:
+            meta_parts.append(f"Time: {run_time}")
+        if epoch is not None:
+            meta_parts.append(f"Epoch: {epoch}")
+        if meta_parts:
+            print(" | ".join(meta_parts))
+
     print("\nPer-Category Results:")
     print("-"*40)
     for category, stats in aggregates['category_aggregates'].items():
-        print(f"{category:<25} | Count: {stats['count']:4} | Mean: {stats['mean_score']:.4f} | Std: {stats['std_score']:.4f}")
+        mean_str = _fmt(stats['mean_score'])
+        std_str = _fmt(stats['std_score'])
+        print(f"{category:<25} | Count: {stats['count']:4} | Mean: {mean_str} | Std: {std_str}")
         cont_metrics = stats.get('continuous_metrics')
         if cont_metrics:
             for field, metrics in cont_metrics.items():
@@ -588,10 +772,10 @@ def print_summary(aggregates: Dict[str, Any], verbose: bool = False):
         for category, stats in aggregates['category_aggregates'].items():
             print(f"\n{category}:")
             print(f"  Count: {stats['count']}")
-            print(f"  Mean:  {stats['mean_score']:.4f}")
-            print(f"  Std:   {stats['std_score']:.4f}")
-            print(f"  Min:   {stats['min_score']:.4f}")
-            print(f"  Max:   {stats['max_score']:.4f}")
+            print(f"  Mean:  {_fmt(stats['mean_score'])}")
+            print(f"  Std:   {_fmt(stats['std_score'])}")
+            print(f"  Min:   {_fmt(stats['min_score'])}")
+            print(f"  Max:   {_fmt(stats['max_score'])}")
             cont_metrics = stats.get('continuous_metrics')
             if cont_metrics:
                 print("  Continuous metrics:")
@@ -621,13 +805,21 @@ def main():
     # Filter by categories if specified
     records = filter_by_categories(records, args.categories, args.verbose)
 
+    run_metadata = _extract_run_metadata(args.json)
+    final_output_path = _augment_output_path(args.output, run_metadata)
+    if args.verbose and final_output_path != args.output:
+        print(f"Augmented output path with run metadata: {final_output_path}")
+
     checkpoint_interval = (
         args.checkpoint_interval if args.checkpoint_interval and args.checkpoint_interval > 0 else None
     )
 
     def checkpoint_callback(partial_results: Dict[str, Any], processed: int) -> None:
         partial_aggregates = aggregate_results(partial_results)
-        save_results(partial_results, partial_aggregates, args.output, args.verbose)
+        if run_metadata:
+            partial_aggregates = dict(partial_aggregates)
+            partial_aggregates['metadata'] = run_metadata
+        save_results(partial_results, partial_aggregates, final_output_path, args.verbose, metadata=run_metadata)
         if args.verbose:
             print(f"Checkpoint saved after {processed} examples")
 
@@ -641,9 +833,12 @@ def main():
 
     # Aggregate results
     aggregates = aggregate_results(results)
+    if run_metadata:
+        aggregates = dict(aggregates)
+        aggregates['metadata'] = run_metadata
 
     # Save results
-    save_results(results, aggregates, args.output, args.verbose)
+    save_results(results, aggregates, final_output_path, args.verbose, metadata=run_metadata)
 
     # Print summary
     print_summary(aggregates, args.verbose)

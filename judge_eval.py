@@ -167,6 +167,67 @@ def _compute_continuous_metrics(preds: List[float], gts: List[float]) -> Optiona
 
     return metrics
 
+def _categorize_acs_severity(text: str) -> str:
+    """Categorize ACS severity response into subcategories."""
+    if not text:
+        return "Unknown"
+    text = str(text).lower()
+    if "no - no evidence" in text:
+        return "No Disease"
+    elif "no - chronic" in text:
+        return "Chronic Occlusion"
+    elif "no - obstructive" in text:
+        return "Obstructive (No Acute)"
+    elif "with complete" in text:
+        return "Acute Complete"
+    elif "with incomplete" in text:
+        return "Acute Incomplete"
+    elif "yes" in text and "acute" in text:
+        return "Acute Other"
+    else:
+        return "Other"
+
+
+def _compute_categorical_accuracy(examples: List[Dict[str, Any]], category: str) -> Optional[Dict[str, Any]]:
+    """Compute per-subcategory accuracy for categorical predictions like acs_severity."""
+    if category != 'acs_severity':
+        return None
+
+    subcategory_stats: Dict[str, Dict[str, int]] = {}
+
+    for ex in examples:
+        gt = ex.get('ground_truth', '')
+        gen = ex.get('generation', '')
+
+        gt_cat = _categorize_acs_severity(gt)
+        pred_cat = _categorize_acs_severity(gen)
+
+        if gt_cat not in subcategory_stats:
+            subcategory_stats[gt_cat] = {'total': 0, 'correct': 0, 'predictions': {}}
+
+        subcategory_stats[gt_cat]['total'] += 1
+        if gt_cat == pred_cat:
+            subcategory_stats[gt_cat]['correct'] += 1
+
+        # Track prediction distribution
+        if pred_cat not in subcategory_stats[gt_cat]['predictions']:
+            subcategory_stats[gt_cat]['predictions'][pred_cat] = 0
+        subcategory_stats[gt_cat]['predictions'][pred_cat] += 1
+
+    # Compute accuracy for each subcategory
+    result = {}
+    for subcat, stats in subcategory_stats.items():
+        if stats['total'] > 0:
+            result[subcat] = {
+                'count': stats['total'],
+                'correct': stats['correct'],
+                'accuracy': stats['correct'] / stats['total'],
+                'prediction_distribution': stats['predictions']
+            }
+
+    return result if result else None
+
+
 def _collect_record_text(record: Dict[str, Any], keys: Optional[List[str]] = None) -> str:
     """Collect text fields from a record for heuristic judge selection."""
     if keys is None:
@@ -262,13 +323,13 @@ def parse_arguments():
         epilog="""
 Examples:
   # Basic evaluation with enhanced CSV
-  python judge_eval_enhanced.py \\
+  python judge_eval.py \\
     --json /path/to/generations.json \\
     --parquet /path/to/metadata.parquet \\
     --output /path/to/results.json
 
   # Sample 50 records
-  python judge_eval_enhanced.py \\
+  python judge_eval.py \\
     --json /path/to/generations.json \\
     --parquet /path/to/metadata.parquet \\
     --output /path/to/results.json \\
@@ -323,16 +384,23 @@ Examples:
         type=int,
         help="Save partial outputs after every N processed examples (default: disabled)"
     )
+    parser.add_argument(
+        "--generation-key",
+        type=str,
+        default="Generation",
+        help="Key to use for generation field in JSON (e.g., 'raw_decoded', 'generated_answer')"
+    )
 
     return parser.parse_args()
 
-def load_and_merge_data(json_path: str, parquet_path: str, verbose: bool = False) -> List[Dict[str, Any]]:
+def load_and_merge_data(json_path: str, parquet_path: str, verbose: bool = False, generation_key: str = "Generation") -> List[Dict[str, Any]]:
     """Load and merge generation JSON with parquet metadata."""
     if verbose:
         print(f"Loading generations from: {json_path}")
+        print(f"Using generation key: {generation_key}")
 
     # Load generations JSON
-    generations = load_generations_json(json_path)
+    generations = load_generations_json(json_path, generation_key=generation_key)
     if verbose:
         print(f"Loaded {len(generations)} generations")
 
@@ -607,6 +675,13 @@ def aggregate_results(results: Dict[str, Any]) -> Dict[str, Any]:
         if category in continuous_metrics:
             category_stats['continuous_metrics'] = continuous_metrics[category]
 
+        # Add categorical accuracy breakdown for applicable categories (e.g., acs_severity)
+        if category == 'acs_severity':
+            cat_examples = [ex for ex in per_example_verdicts if ex.get('prompt_category') == category]
+            categorical_acc = _compute_categorical_accuracy(cat_examples, category)
+            if categorical_acc:
+                category_stats['subcategory_accuracy'] = categorical_acc
+
         category_aggregates[category] = category_stats
 
     # Calculate overall aggregated score using category means
@@ -797,7 +872,7 @@ def main():
     args = parse_arguments()
 
     # Load and merge data
-    records = load_and_merge_data(args.json, args.parquet, args.verbose)
+    records = load_and_merge_data(args.json, args.parquet, args.verbose, generation_key=args.generation_key)
 
     # Sample if requested
     records = sample_data(records, args, args.verbose)

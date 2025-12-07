@@ -9,10 +9,43 @@ import pandas as pd
 from typing import Dict, List, Any, Optional, Tuple
 from pathlib import Path
 
-def load_generations_json(json_path: str) -> Dict[str, Any]:
-    """Load generations JSON file and normalize structure."""
+def load_generations_json(json_path: str, generation_key: str = "Generation") -> Dict[str, Any]:
+    """Load generations JSON file and normalize structure.
+
+    Args:
+        json_path: Path to JSON file
+        generation_key: Key to use for generation field (e.g., "Generation", "raw_decoded", "generated_answer")
+
+    Returns:
+        Dictionary with normalized structure
+    """
     with open(json_path, 'r') as f:
         data = json.load(f)
+
+    # Handle checkpoint format with 'results' list
+    if isinstance(data, dict) and 'results' in data and isinstance(data['results'], list):
+        result = {}
+        for idx, item in enumerate(data['results']):
+            if not isinstance(item, dict):
+                continue
+
+            # Use unique index-based key to avoid overwrites when same waveform has multiple questions
+            # This ensures each question/prompt gets its own entry
+            waveform_path = item.get('waveform_path', item.get('waveform_id', ''))
+            category = item.get('category', '')
+
+            # Create unique key: index is guaranteed unique
+            key = f"idx_{idx}"
+
+            # Store waveform path separately for matching
+            result[key] = {
+                "Generation": item.get(generation_key, item.get("generated_answer", "")),
+                "Ground truth": item.get("reference_answer", item.get("Ground truth", "")),
+                "Prompt": item.get("question", item.get("Question", item.get("Prompt", ""))),
+                "_waveform_path": waveform_path,  # Store for matching
+                "_category": category  # Store category for potential filtering
+            }
+        return result
 
     # Handle different JSON structures
     if isinstance(data, dict):
@@ -27,7 +60,7 @@ def load_generations_json(json_path: str) -> Dict[str, Any]:
             for key, value in data.items():
                 if isinstance(value, dict):
                     result[key] = {
-                        "Generation": value.get("Generation", ""),
+                        "Generation": value.get(generation_key, value.get("Generation", "")),
                         "Ground truth": value.get("Ground truth", ""),
                         "Prompt": value.get("Question", value.get("Prompt", ""))
                     }
@@ -45,7 +78,7 @@ def load_generations_json(json_path: str) -> Dict[str, Any]:
             key = str(i)
             if isinstance(item, dict):
                 result[key] = {
-                    "Generation": item.get("Generation", ""),
+                    "Generation": item.get(generation_key, item.get("Generation", "")),
                     "Ground truth": item.get("Ground truth", ""),
                     "Prompt": item.get("Prompt", "")
                 }
@@ -114,6 +147,7 @@ def merge_generations_with_metadata(
         List of merged records
     """
     merged_records = []
+    unmatched_json_keys = []
 
     # Create mapping from normalized basename to metadata row
     metadata_map = {}
@@ -127,8 +161,18 @@ def merge_generations_with_metadata(
 
     # Process each generation
     for json_key, json_data in generations.items():
-        # Extract basename from JSON key
-        json_basename = normalize_filename(json_key)
+        # Skip special keys that don't represent actual generations
+        if json_key.startswith('__') or not isinstance(json_data, dict):
+            continue
+
+        # Check if we have a stored waveform path from checkpoint format
+        stored_waveform_path = json_data.get('_waveform_path', '')
+        if stored_waveform_path:
+            # Use the stored waveform path for matching
+            json_basename = normalize_filename(os.path.basename(stored_waveform_path))
+        else:
+            # Extract basename from JSON key
+            json_basename = normalize_filename(json_key)
 
         # Try exact match first
         metadata_row = metadata_map.get(json_basename)
@@ -163,19 +207,42 @@ def merge_generations_with_metadata(
                     metadata_row = row_data
                     break
 
+        # Store JSON category before merge (for judge selection)
+        json_category = json_data.get('_category', '')
+
         # Create merged record
         merged_record = {
             'json_key': json_key,
             'generation': json_data.get(json_key_field, ''),
             'ground_truth': json_data.get(gt_key_field, ''),
             'prompt': json_data.get(prompt_key_field, ''),
-            'matched': metadata_row is not None
+            'matched': metadata_row is not None,
+            'json_category': json_category  # Preserve JSON category for judge selection
         }
 
         # Add metadata if matched
         if metadata_row:
+            # Preserve original values from JSON before update
+            original_generation = merged_record['generation']
+            original_ground_truth = merged_record['ground_truth']
+            original_prompt = merged_record['prompt']
+
             merged_record.update(metadata_row)
+
+            # Restore original values from JSON (they should not be overwritten by parquet)
+            if original_generation:
+                merged_record['generation'] = original_generation
+            if original_ground_truth:
+                merged_record['ground_truth'] = original_ground_truth
+            if original_prompt:
+                merged_record['prompt'] = original_prompt
+
+            # If JSON had a category, preserve it as the primary category for judge selection
+            if json_category:
+                merged_record['prompt_category'] = json_category
         else:
+            # Track unmatched records
+            unmatched_json_keys.append(json_key)
             # Add empty metadata fields
             merged_record.update({
                 'Waveform_psapath': '',
@@ -183,6 +250,52 @@ def merge_generations_with_metadata(
             })
 
         merged_records.append(merged_record)
+
+    # Print diagnostic info if there are unmatched records
+    if unmatched_json_keys:
+        print("\n" + "="*80)
+        print(f"⚠️  MATCHING DIAGNOSTICS: {len(unmatched_json_keys)} unmatched records")
+        print("="*80)
+
+        # Show sample of unmatched JSON keys (first 5)
+        print("\n📋 Sample unmatched JSON keys (first 5):")
+        for i, key in enumerate(unmatched_json_keys[:5], 1):
+            print(f"  {i}. {key}")
+
+        # Show sample of available parquet basenames (first 5)
+        print("\n📋 Sample available parquet basenames (first 5):")
+        for i, basename in enumerate(list(metadata_map.keys())[:5], 1):
+            print(f"  {i}. {basename}")
+
+        # Show some statistics
+        print(f"\n📊 Statistics:")
+        print(f"  - Total JSON keys: {len(generations)}")
+        print(f"  - Total parquet basenames: {len(metadata_map)}")
+        print(f"  - Matched records: {len(generations) - len(unmatched_json_keys)}")
+        print(f"  - Unmatched records: {len(unmatched_json_keys)}")
+        print(f"  - Match rate: {(len(generations) - len(unmatched_json_keys)) / len(generations) * 100:.1f}%")
+
+        # Show pattern analysis
+        print("\n🔍 Pattern Analysis:")
+
+        # Analyze JSON key patterns
+        json_has_extension = sum(1 for k in list(unmatched_json_keys[:10]) if '.npy' in k.lower())
+        json_has_timestamp = sum(1 for k in list(unmatched_json_keys[:10]) if any(c.isdigit() for c in k))
+
+        print(f"  JSON keys (sample of 10):")
+        print(f"    - Have .npy extension: {json_has_extension}/10")
+        print(f"    - Have timestamps/numbers: {json_has_timestamp}/10")
+
+        # Analyze parquet basename patterns
+        parquet_keys = list(metadata_map.keys())[:10]
+        parquet_has_extension = sum(1 for k in parquet_keys if '.npy' in k.lower())
+        parquet_has_timestamp = sum(1 for k in parquet_keys if any(c.isdigit() for c in k))
+
+        print(f"  Parquet basenames (sample of 10):")
+        print(f"    - Have .npy extension: {parquet_has_extension}/10")
+        print(f"    - Have timestamps/numbers: {parquet_has_timestamp}/10")
+
+        print("\n" + "="*80 + "\n")
 
     return merged_records
 

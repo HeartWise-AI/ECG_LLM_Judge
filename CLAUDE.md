@@ -84,6 +84,9 @@ python judge_eval.py --verbose ...
    - Argument parsing and validation
    - Orchestrates evaluation pipeline
    - Aggregates results and generates reports
+   - Continuous metrics (MAE, Pearson, Spearman, ICC)
+   - Subcategory accuracy for categorical predictions
+   - Checkpointing for long-running evaluations
 
 ### Judge Categories
 

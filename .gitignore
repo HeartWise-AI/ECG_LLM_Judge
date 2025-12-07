@@ -6,6 +6,16 @@ output/
 /output/*.csv
 *.parquet
 
+# Evaluation results and intermediate files
+results_*.json
+results_*.csv
+*_generations.json
+*_enhanced.csv
+*_summary.json
+test_*.json
+av30b569*.json
+*_metadata.parquet
+
 # Environment
 .env
 .env.*

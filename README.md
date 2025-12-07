@@ -15,7 +15,7 @@ This module provides comprehensive evaluation capabilities for ECG interpretatio
 
 ### Single Model Evaluation
 ```bash
-python judge_eval_enhanced.py \
+python judge_eval.py \
   --json data/model_generations.json \
   --parquet /path/to/metadata.parquet \
   --output output/results.json \
@@ -38,7 +38,7 @@ See [`COMPARISON_README.md`](COMPARISON_README.md) for detailed comparison workf
 1. **`llm_client.py`**: Fireworks DeepSeek client with JSON-focused chat interface
 2. **`judges.py`**: Core evaluation judges and utilities with strict verdict schema
 3. **`merge_utils.py`**: Utilities for merging generation JSON with parquet metadata
-4. **`judge_eval_enhanced.py`**: Enhanced CLI evaluator with continuous metrics (MAE, Pearson, ICC)
+4. **`judge_eval.py`**: CLI evaluator with continuous metrics, subcategory accuracy, and checkpointing
 5. **`run_comparison.py`**: Meta script for batch evaluation and model comparison
 6. **`ontology/ecg_ontology.json`**: Canonical ECG terminology with synonyms
 7. **`schemas/json_interpretation.schema.json`**: Strict JSON schema for validation
@@ -86,13 +86,15 @@ Required packages:
 Evaluate a single model with comprehensive metrics including continuous statistics:
 
 ```bash
-python judge_eval_enhanced.py \
+python judge_eval.py \
   --json /path/to/generations.json \
   --parquet /path/to/metadata.parquet \
   --output results.json \
   --sample 1000 \
   --stratify \
-  --verbose
+  --verbose \
+  --checkpoint-interval 500 \
+  --generation-key generated_answer
 ```
 
 **Output files:**
@@ -146,6 +148,8 @@ See [`COMPARISON_README.md`](COMPARISON_README.md) for complete documentation.
 - `--stratify`: Stratify sampling by prompt_category
 - `--verbose`: Enable verbose output
 - `--categories`: Specific categories to evaluate
+- `--checkpoint-interval`: Save partial results every N examples (for long runs)
+- `--generation-key`: JSON key for model output (e.g., `generated_answer`, `raw_decoded`)
 
 **Comparison-specific options:**
 - `--data-dir`: Directory with JSON files (default: `data`)
@@ -162,7 +166,7 @@ See [`COMPARISON_README.md`](COMPARISON_README.md) for complete documentation.
 - **`lvef_judge`**: LVEF with ±5% tolerance and functional band scoring
   - Continuous metrics for ejection fraction predictions
 - **`classification_judge`**: Exact string matching for categorical tasks
-- **`acs_severity_judge`**: ACS severity classification
+- **`acs_severity_judge`**: ACS severity classification with subcategory accuracy breakdown
 - **`culprit_artery_judge`**: Culprit artery identification
 - **`afib_risk_judge`**: AFib risk assessment
 - **`urgency_assessment_judge`**: Clinical urgency evaluation
@@ -365,7 +369,7 @@ Required columns:
 Set environment variable for verbose logging:
 ```bash
 export LLM_JUDGE_DEBUG=1
-python judge_eval_enhanced.py --verbose ...
+python judge_eval.py --verbose ...
 ```
 
 ## Workflows
@@ -373,11 +377,12 @@ python judge_eval_enhanced.py --verbose ...
 ### Workflow 1: Single Model Evaluation
 ```bash
 # Evaluate one model with full metrics
-python judge_eval_enhanced.py \
+python judge_eval.py \
   --json data/model_epoch_5.json \
   --parquet /path/to/metadata.parquet \
   --output output/model_e5_results.json \
-  --verbose
+  --verbose \
+  --checkpoint-interval 500
 ```
 
 ### Workflow 2: Multi-Model Comparison
@@ -408,7 +413,7 @@ python run_comparison.py \
 ### Workflow 4: Category-Specific Analysis
 ```bash
 # Evaluate only specific categories
-python judge_eval_enhanced.py \
+python judge_eval.py \
   --json data/model.json \
   --parquet /path/to/metadata.parquet \
   --output output/interval_analysis.json \
@@ -425,7 +430,7 @@ When adding new judges:
 5. Add tests and documentation
 
 When adding new metrics:
-1. Implement metric function in `judge_eval_enhanced.py`
+1. Implement metric function in `judge_eval.py`
 2. Update `_compute_continuous_metrics()` to include new metric
 3. Update `print_summary()` to display new metric
 4. Update comparison logic in `run_comparison.py`
@@ -442,7 +447,7 @@ LLM_JUDGE/
 ├── .env                          # API keys (not in git)
 ├── env.example                   # Template for .env
 │
-├── judge_eval_enhanced.py        # Enhanced CLI with continuous metrics
+├── judge_eval.py                 # CLI with continuous metrics and checkpointing
 ├── run_comparison.py             # Multi-model comparison script
 ├── run_comparison.sh             # Wrapper script
 ├── judges.py                     # Judge implementations

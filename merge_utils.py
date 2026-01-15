@@ -5,9 +5,124 @@ Handles merging on .npy basename against Waveform_psapath.
 
 import os
 import json
+import re
 import pandas as pd
 from typing import Dict, List, Any, Optional, Tuple
 from pathlib import Path
+
+
+def infer_category_from_question(question: str) -> str:
+    """
+    Infer the prompt_category from the question text.
+
+    This is critical to prevent mismatches where e.g., json_interpretation
+    samples get matched to LVEF parquet rows for the same waveform.
+
+    Args:
+        question: The question/prompt text
+
+    Returns:
+        Inferred category string
+    """
+    if not question:
+        return "unknown"
+
+    q_lower = question.lower()
+
+    # JSON interpretation - check first as it's very specific
+    if any(x in q_lower for x in [
+        'json', 'structured', 'keys rhythm', 'keys conduction',
+        'return ecg findings as json', 'provide structured'
+    ]):
+        return "json_interpretation"
+
+    # LVEF - ejection fraction questions
+    if any(x in q_lower for x in [
+        'ejection fraction', 'lvef', 'left ventricular function',
+        "patient's ef", 'ventricular ejection'
+    ]):
+        return "lvef"
+
+    # AFib risk
+    if any(x in q_lower for x in [
+        'afib risk', 'atrial fibrillation risk', 'future afib',
+        'risk of developing atrial fibrillation', 'af risk'
+    ]):
+        return "afib_risk"
+
+    # ACS severity
+    if any(x in q_lower for x in [
+        'acs severity', 'acute coronary', 'coronary syndrome severity',
+        'stemi', 'nstemi'
+    ]):
+        return "acs_severity"
+
+    # Culprit artery
+    if any(x in q_lower for x in [
+        'culprit artery', 'culprit vessel', 'which artery',
+        'coronary artery', 'lad', 'lcx', 'rca'
+    ]):
+        return "culprit_artery"
+
+    # Structural heart disease
+    if any(x in q_lower for x in [
+        'structural heart', 'structural disease', 'echocardiography',
+        'shd', 'cardiomyopathy'
+    ]):
+        return "structural_heart_disease"
+
+    # ECG intervals
+    if any(x in q_lower for x in [
+        'pr interval', 'qt interval', 'qrs duration', 'qtc',
+        'intervals', 'heart rate'
+    ]) and 'json' not in q_lower:
+        return "ecg_interval"
+
+    # Classification - is this normal/abnormal
+    if any(x in q_lower for x in [
+        'is this a normal', 'is there anything wrong',
+        'classify', 'abnormal', 'pathological'
+    ]):
+        return "classification"
+
+    # Urgency
+    if any(x in q_lower for x in [
+        'urgency', 'urgent', 'emergency', 'immediate'
+    ]):
+        return "urgency_assessment"
+
+    # Localization questions
+    if 'st elevation' in q_lower or 'st-elevation' in q_lower:
+        return "localization_st_elevation"
+    if 'st depression' in q_lower or 'st-depression' in q_lower:
+        return "localization_st_depression"
+    if 'q wave' in q_lower or 'q-wave' in q_lower:
+        return "localization_q_wave"
+    if 't wave' in q_lower or 't-wave' in q_lower:
+        return "localization_t_wave"
+    if 'qrs axis' in q_lower or 'axis deviation' in q_lower:
+        return "localization_qrs_axis"
+
+    # Category-specific questions
+    if 'rhythm' in q_lower:
+        return "category_rhythm"
+    if 'infarct' in q_lower or 'ischemia' in q_lower:
+        return "category_infarct_ischemia"
+    if 'conduction' in q_lower or 'block' in q_lower:
+        return "category_conduction"
+    if 'chamber' in q_lower or 'enlargement' in q_lower:
+        return "category_chamber_enlargement"
+    if 'pericarditis' in q_lower:
+        return "category_pericarditis"
+
+    # General interpretation - default for open-ended questions
+    if any(x in q_lower for x in [
+        'analysis', 'interpret', 'findings', 'what is your',
+        'describe', 'ecg shows', 'tell me about'
+    ]):
+        return "interpretation"
+
+    return "unknown"
 
 def load_generations_json(json_path: str, generation_key: str = "Generation") -> Dict[str, Any]:
     """Load generations JSON file and normalize structure.
@@ -51,9 +166,32 @@ def load_generations_json(json_path: str, generation_key: str = "Generation") ->
     if isinstance(data, dict):
         # Check if it's already in the expected format
         first_key = next(iter(data.keys()))
-        if isinstance(data[first_key], dict) and "Generation" in data[first_key]:
+        first_value = data[first_key]
+
+        if isinstance(first_value, dict) and "Generation" in first_value:
             # Already in expected format
             return data
+        elif isinstance(first_value, list) and len(first_value) > 0 and isinstance(first_value[0], dict):
+            # Nested list format: each key maps to a list of Q&A pairs
+            # Example: {"waveform.npy": [{"Question": ..., "Generation": ..., "Ground truth": ..., "Category": ...}, ...]}
+            result = {}
+            for waveform_key, qa_list in data.items():
+                if not isinstance(qa_list, list):
+                    continue
+                for i, qa in enumerate(qa_list):
+                    if not isinstance(qa, dict):
+                        continue
+                    # Create unique key for each Q&A pair
+                    flat_key = f"{waveform_key}_{i}"
+                    result[flat_key] = {
+                        "Generation": qa.get(generation_key, qa.get("Generation", "")),
+                        "Ground truth": qa.get("Ground truth", ""),
+                        "Prompt": qa.get("Question", qa.get("Prompt", "")),
+                        "_waveform_path": waveform_key,  # Store original waveform for matching
+                        "_category": qa.get("Category", "")  # Store category for judge selection
+                    }
+            print(f"Auto-flattened nested JSON: {len(data)} waveforms -> {len(result)} Q&A pairs")
+            return result
         else:
             # Convert to expected format
             result = {}
@@ -136,6 +274,10 @@ def merge_generations_with_metadata(
     """
     Merge generations JSON with parquet metadata on .npy basename.
 
+    IMPORTANT: This function now uses category-aware matching to prevent
+    mismatches where e.g., json_interpretation samples get matched to LVEF
+    parquet rows for the same waveform.
+
     Args:
         generations: Loaded generations JSON
         metadata_df: Loaded parquet DataFrame
@@ -149,15 +291,26 @@ def merge_generations_with_metadata(
     merged_records = []
     unmatched_json_keys = []
 
-    # Create mapping from normalized basename to metadata row
-    metadata_map = {}
+    # Create TWO mappings:
+    # 1. (basename, category) -> row for category-specific matching
+    # 2. basename -> row for fallback matching (uses first row found)
+    metadata_map_with_category = {}  # Key: (normalized_basename, category)
+    metadata_map_basename_only = {}  # Key: normalized_basename (fallback)
+
     for idx, row in metadata_df.iterrows():
         # Try different possible column names for waveform path
         waveform_path = row.get('Waveform_psapath', '') or row.get('waveform_path_psa', '') or row.get('waveform_path', '')
         if waveform_path:
             npy_basename = extract_npy_basename(waveform_path)
             normalized_name = normalize_filename(npy_basename)
-            metadata_map[normalized_name] = row.to_dict()
+            category = row.get('prompt_category', 'unknown')
+
+            # Store with category key for precise matching
+            metadata_map_with_category[(normalized_name, category)] = row.to_dict()
+
+            # Store basename-only for fallback (only store first occurrence)
+            if normalized_name not in metadata_map_basename_only:
+                metadata_map_basename_only[normalized_name] = row.to_dict()
 
     # Process each generation
     for json_key, json_data in generations.items():
@@ -174,19 +327,34 @@ def merge_generations_with_metadata(
             # Extract basename from JSON key
             json_basename = normalize_filename(json_key)
 
-        # Try exact match first
-        metadata_row = metadata_map.get(json_basename)
+        # CRITICAL: Infer category from the question text
+        # This prevents json_interpretation samples from being matched to LVEF rows
+        question_text = json_data.get(prompt_key_field, '') or json_data.get('Question', '')
+        inferred_category = infer_category_from_question(question_text)
 
-        # If no exact match, try numeric ID matching
+        # Store JSON category (prefer stored, then inferred)
+        json_category = json_data.get('_category', '') or inferred_category
+
+        # Try category-aware match first (most precise)
+        metadata_row = metadata_map_with_category.get((json_basename, json_category))
+
+        # If no category match, try with inferred category
+        if metadata_row is None and inferred_category != json_category:
+            metadata_row = metadata_map_with_category.get((json_basename, inferred_category))
+
+        # If still no match, try basename-only fallback
         if metadata_row is None:
-            import re
+            metadata_row = metadata_map_basename_only.get(json_basename)
+
+        # If no exact match, try numeric ID matching (fallback)
+        if metadata_row is None:
             # Extract numeric ID from JSON key (e.g., '0288885_06-13-2012_14-47-25.npy' -> '0288885')
             json_match = re.search(r'(\d+)', json_key)
             if json_match:
                 json_id = json_match.group(1)
 
                 # Look for matching numeric ID in parquet paths
-                for normalized_name, row_data in metadata_map.items():
+                for normalized_name, row_data in metadata_map_basename_only.items():
                     parquet_match = re.search(r'(\d+)', normalized_name)
                     if parquet_match and parquet_match.group(1) == json_id:
                         metadata_row = row_data
@@ -202,13 +370,10 @@ def merge_generations_with_metadata(
                     break
 
             # Try stem match
-            for normalized_name, row_data in metadata_map.items():
+            for normalized_name, row_data in metadata_map_basename_only.items():
                 if normalized_name.startswith(json_stem) or json_stem.startswith(normalized_name):
                     metadata_row = row_data
                     break
-
-        # Store JSON category before merge (for judge selection)
-        json_category = json_data.get('_category', '')
 
         # Create merged record
         merged_record = {
@@ -217,7 +382,8 @@ def merge_generations_with_metadata(
             'ground_truth': json_data.get(gt_key_field, ''),
             'prompt': json_data.get(prompt_key_field, ''),
             'matched': metadata_row is not None,
-            'json_category': json_category  # Preserve JSON category for judge selection
+            'json_category': json_category,  # Preserve JSON category for judge selection
+            'inferred_category': inferred_category  # Store inferred category for debugging
         }
 
         # Add metadata if matched
@@ -237,16 +403,21 @@ def merge_generations_with_metadata(
             if original_prompt:
                 merged_record['prompt'] = original_prompt
 
-            # If JSON had a category, preserve it as the primary category for judge selection
-            if json_category:
+            # CRITICAL: Use inferred category for judge selection, NOT parquet category
+            # This ensures json_interpretation samples use json_interpretation_judge
+            # even if they matched against an LVEF parquet row
+            if inferred_category and inferred_category != 'unknown':
+                merged_record['prompt_category'] = inferred_category
+            elif json_category and json_category != 'unknown':
                 merged_record['prompt_category'] = json_category
+            # else: keep parquet's prompt_category as fallback
         else:
             # Track unmatched records
             unmatched_json_keys.append(json_key)
-            # Add empty metadata fields
+            # Add empty metadata fields, use inferred category
             merged_record.update({
                 'Waveform_psapath': '',
-                'prompt_category': 'unknown'
+                'prompt_category': inferred_category if inferred_category != 'unknown' else 'unknown'
             })
 
         merged_records.append(merged_record)
@@ -264,13 +435,13 @@ def merge_generations_with_metadata(
 
         # Show sample of available parquet basenames (first 5)
         print("\n📋 Sample available parquet basenames (first 5):")
-        for i, basename in enumerate(list(metadata_map.keys())[:5], 1):
+        for i, basename in enumerate(list(metadata_map_basename_only.keys())[:5], 1):
             print(f"  {i}. {basename}")
 
         # Show some statistics
         print(f"\n📊 Statistics:")
         print(f"  - Total JSON keys: {len(generations)}")
-        print(f"  - Total parquet basenames: {len(metadata_map)}")
+        print(f"  - Total parquet basenames: {len(metadata_map_basename_only)}")
         print(f"  - Matched records: {len(generations) - len(unmatched_json_keys)}")
         print(f"  - Unmatched records: {len(unmatched_json_keys)}")
         print(f"  - Match rate: {(len(generations) - len(unmatched_json_keys)) / len(generations) * 100:.1f}%")
@@ -287,7 +458,7 @@ def merge_generations_with_metadata(
         print(f"    - Have timestamps/numbers: {json_has_timestamp}/10")
 
         # Analyze parquet basename patterns
-        parquet_keys = list(metadata_map.keys())[:10]
+        parquet_keys = list(metadata_map_basename_only.keys())[:10]
         parquet_has_extension = sum(1 for k in parquet_keys if '.npy' in k.lower())
         parquet_has_timestamp = sum(1 for k in parquet_keys if any(c.isdigit() for c in k))
 

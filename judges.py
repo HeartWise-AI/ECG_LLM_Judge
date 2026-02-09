@@ -29,7 +29,8 @@ CATEGORY_WEIGHTS = {
     "acs_severity": 0.05,
     "culprit_artery": 0.05,
     "afib_risk": 0.05,
-    "urgency_assessment": 0.05
+    "urgency_assessment": 0.05,
+    "structural_heart_disease": 0.05
 }
 
 # Tolerance values for numeric comparisons

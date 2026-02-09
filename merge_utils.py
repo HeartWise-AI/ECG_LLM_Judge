@@ -11,119 +11,6 @@ from typing import Dict, List, Any, Optional, Tuple
 from pathlib import Path
 
 
-def infer_category_from_question(question: str) -> str:
-    """
-    Infer the prompt_category from the question text.
-
-    This is critical to prevent mismatches where e.g., json_interpretation
-    samples get matched to LVEF parquet rows for the same waveform.
-
-    Args:
-        question: The question/prompt text
-
-    Returns:
-        Inferred category string
-    """
-    if not question:
-        return "unknown"
-
-    q_lower = question.lower()
-
-    # JSON interpretation - check first as it's very specific
-    if any(x in q_lower for x in [
-        'json', 'structured', 'keys rhythm', 'keys conduction',
-        'return ecg findings as json', 'provide structured'
-    ]):
-        return "json_interpretation"
-
-    # LVEF - ejection fraction questions
-    if any(x in q_lower for x in [
-        'ejection fraction', 'lvef', 'left ventricular function',
-        "patient's ef", 'ventricular ejection'
-    ]):
-        return "lvef"
-
-    # AFib risk
-    if any(x in q_lower for x in [
-        'afib risk', 'atrial fibrillation risk', 'future afib',
-        'risk of developing atrial fibrillation', 'af risk'
-    ]):
-        return "afib_risk"
-
-    # ACS severity
-    if any(x in q_lower for x in [
-        'acs severity', 'acute coronary', 'coronary syndrome severity',
-        'stemi', 'nstemi'
-    ]):
-        return "acs_severity"
-
-    # Culprit artery
-    if any(x in q_lower for x in [
-        'culprit artery', 'culprit vessel', 'which artery',
-        'coronary artery', 'lad', 'lcx', 'rca'
-    ]):
-        return "culprit_artery"
-
-    # Structural heart disease
-    if any(x in q_lower for x in [
-        'structural heart', 'structural disease', 'echocardiography',
-        'shd', 'cardiomyopathy'
-    ]):
-        return "structural_heart_disease"
-
-    # ECG intervals
-    if any(x in q_lower for x in [
-        'pr interval', 'qt interval', 'qrs duration', 'qtc',
-        'intervals', 'heart rate'
-    ]) and 'json' not in q_lower:
-        return "ecg_interval"
-
-    # Classification - is this normal/abnormal
-    if any(x in q_lower for x in [
-        'is this a normal', 'is there anything wrong',
-        'classify', 'abnormal', 'pathological'
-    ]):
-        return "classification"
-
-    # Urgency
-    if any(x in q_lower for x in [
-        'urgency', 'urgent', 'emergency', 'immediate'
-    ]):
-        return "urgency_assessment"
-
-    # Localization questions
-    if 'st elevation' in q_lower or 'st-elevation' in q_lower:
-        return "localization_st_elevation"
-    if 'st depression' in q_lower or 'st-depression' in q_lower:
-        return "localization_st_depression"
-    if 'q wave' in q_lower or 'q-wave' in q_lower:
-        return "localization_q_wave"
-    if 't wave' in q_lower or 't-wave' in q_lower:
-        return "localization_t_wave"
-    if 'qrs axis' in q_lower or 'axis deviation' in q_lower:
-        return "localization_qrs_axis"
-
-    # Category-specific questions
-    if 'rhythm' in q_lower:
-        return "category_rhythm"
-    if 'infarct' in q_lower or 'ischemia' in q_lower:
-        return "category_infarct_ischemia"
-    if 'conduction' in q_lower or 'block' in q_lower:
-        return "category_conduction"
-    if 'chamber' in q_lower or 'enlargement' in q_lower:
-        return "category_chamber_enlargement"
-    if 'pericarditis' in q_lower:
-        return "category_pericarditis"
-
-    # General interpretation - default for open-ended questions
-    if any(x in q_lower for x in [
-        'analysis', 'interpret', 'findings', 'what is your',
-        'describe', 'ecg shows', 'tell me about'
-    ]):
-        return "interpretation"
-
-    return "unknown"
-
 def load_generations_json(json_path: str, generation_key: str = "Generation") -> Dict[str, Any]:
     """Load generations JSON file and normalize structure.
 
@@ -327,22 +214,16 @@ def merge_generations_with_metadata(
             # Extract basename from JSON key
             json_basename = normalize_filename(json_key)
 
-        # CRITICAL: Infer category from the question text
-        # This prevents json_interpretation samples from being matched to LVEF rows
-        question_text = json_data.get(prompt_key_field, '') or json_data.get('Question', '')
-        inferred_category = infer_category_from_question(question_text)
-
-        # Store JSON category (prefer stored, then inferred)
-        json_category = json_data.get('_category', '') or inferred_category
+        # Store JSON category if available from checkpoint format
+        json_category = json_data.get('_category', '')
 
         # Try category-aware match first (most precise)
-        metadata_row = metadata_map_with_category.get((json_basename, json_category))
+        if json_category:
+            metadata_row = metadata_map_with_category.get((json_basename, json_category))
+        else:
+            metadata_row = None
 
-        # If no category match, try with inferred category
-        if metadata_row is None and inferred_category != json_category:
-            metadata_row = metadata_map_with_category.get((json_basename, inferred_category))
-
-        # If still no match, try basename-only fallback
+        # If no category match, try basename-only fallback
         if metadata_row is None:
             metadata_row = metadata_map_basename_only.get(json_basename)
 
@@ -382,8 +263,6 @@ def merge_generations_with_metadata(
             'ground_truth': json_data.get(gt_key_field, ''),
             'prompt': json_data.get(prompt_key_field, ''),
             'matched': metadata_row is not None,
-            'json_category': json_category,  # Preserve JSON category for judge selection
-            'inferred_category': inferred_category  # Store inferred category for debugging
         }
 
         # Add metadata if matched
@@ -403,21 +282,16 @@ def merge_generations_with_metadata(
             if original_prompt:
                 merged_record['prompt'] = original_prompt
 
-            # CRITICAL: Use inferred category for judge selection, NOT parquet category
-            # This ensures json_interpretation samples use json_interpretation_judge
-            # even if they matched against an LVEF parquet row
-            if inferred_category and inferred_category != 'unknown':
-                merged_record['prompt_category'] = inferred_category
-            elif json_category and json_category != 'unknown':
+            # Use JSON category if available, otherwise keep parquet's prompt_category
+            if json_category and json_category != 'unknown':
                 merged_record['prompt_category'] = json_category
-            # else: keep parquet's prompt_category as fallback
         else:
             # Track unmatched records
             unmatched_json_keys.append(json_key)
-            # Add empty metadata fields, use inferred category
+            # Add empty metadata fields
             merged_record.update({
                 'Waveform_psapath': '',
-                'prompt_category': inferred_category if inferred_category != 'unknown' else 'unknown'
+                'prompt_category': json_category if json_category else 'unknown'
             })
 
         merged_records.append(merged_record)
@@ -561,6 +435,9 @@ def get_category_judge_mapping() -> Dict[str, List[str]]:
         "category_infarct_ischemia": ["classification_judge"],  # Placeholder
         "category_conduction": ["classification_judge"],  # Placeholder
         "category_chamber": ["classification_judge"],  # Placeholder
+        "category_chamber_enlargement": ["classification_judge"],
         "category_pericarditis": ["classification_judge"],  # Placeholder
-        "category_other": ["classification_judge"]  # Placeholder
+        "category_other": ["classification_judge"],  # Placeholder
+        "structural_heart_disease": ["classification_judge"],
+        "random_finding_question": ["classification_judge"]
     }

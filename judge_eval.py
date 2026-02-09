@@ -340,13 +340,15 @@ Examples:
 
     parser.add_argument(
         "--json",
-        required=True,
-        help="Path to generations JSON file"
+        help="Path to generations JSON file (required unless --csv is used)"
     )
     parser.add_argument(
         "--parquet",
-        required=True,
-        help="Path to parquet metadata file"
+        help="Path to parquet metadata file (required unless --csv is used)"
+    )
+    parser.add_argument(
+        "--csv",
+        help="Path to a self-contained CSV file with columns: waveform_name, waveform_path, question, generation, ground_truth, prompt_category"
     )
     parser.add_argument(
         "--output",
@@ -391,7 +393,17 @@ Examples:
         help="Key to use for generation field in JSON (e.g., 'raw_decoded', 'generated_answer')"
     )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+
+    # Mutual exclusion: --csv XOR (--json + --parquet)
+    if args.csv:
+        if args.json or args.parquet:
+            parser.error("--csv cannot be used together with --json/--parquet")
+    else:
+        if not args.json or not args.parquet:
+            parser.error("--json and --parquet are required unless --csv is provided")
+
+    return args
 
 def load_and_merge_data(json_path: str, parquet_path: str, verbose: bool = False, generation_key: str = "Generation") -> List[Dict[str, Any]]:
     """Load and merge generation JSON with parquet metadata."""
@@ -436,6 +448,54 @@ def load_and_merge_data(json_path: str, parquet_path: str, verbose: bool = False
         )
 
     return merged_records
+
+
+def load_csv_records(csv_path: str, verbose: bool = False) -> List[Dict[str, Any]]:
+    """Load a self-contained CSV file as evaluation records.
+
+    Expected columns: waveform_name, waveform_path, question, generation,
+                      ground_truth, prompt_category.
+
+    Returns:
+        List of record dicts compatible with the evaluation pipeline.
+    """
+    if verbose:
+        print(f"Loading CSV records from: {csv_path}")
+
+    df = pd.read_csv(csv_path)
+
+    required_cols = {"generation", "ground_truth", "prompt_category"}
+    missing = required_cols - set(df.columns)
+    if missing:
+        raise RuntimeError(f"CSV is missing required columns: {missing}")
+
+    records: List[Dict[str, Any]] = []
+    for _, row in df.iterrows():
+        record: Dict[str, Any] = {
+            "json_key": str(row.get("waveform_name", "")) if not pd.isna(row.get("waveform_name")) else "",
+            "generation": str(row["generation"]) if not pd.isna(row["generation"]) else "",
+            "ground_truth": str(row["ground_truth"]) if not pd.isna(row["ground_truth"]) else "",
+            "prompt": str(row.get("question", "")) if not pd.isna(row.get("question")) else "",
+            "prompt_category": str(row["prompt_category"]) if not pd.isna(row["prompt_category"]) else "unknown",
+            "matched": True,
+            "waveform_name": str(row.get("waveform_name", "")) if not pd.isna(row.get("waveform_name")) else "",
+            "waveform_path": str(row.get("waveform_path", "")) if not pd.isna(row.get("waveform_path")) else "",
+        }
+        records.append(record)
+
+    if verbose:
+        print(f"Loaded {len(records)} records from CSV")
+        categories = {}
+        for r in records:
+            cat = r["prompt_category"]
+            categories[cat] = categories.get(cat, 0) + 1
+        print(f"Category distribution: {dict(sorted(categories.items(), key=lambda x: -x[1]))}")
+
+    if len(records) == 0:
+        raise RuntimeError("CSV file contains no records; aborting evaluation.")
+
+    return records
+
 
 def sample_data(records: List[Dict[str, Any]], args, verbose: bool = False) -> List[Dict[str, Any]]:
     """Sample records if requested."""
@@ -871,8 +931,11 @@ def main():
     """Main execution function."""
     args = parse_arguments()
 
-    # Load and merge data
-    records = load_and_merge_data(args.json, args.parquet, args.verbose, generation_key=args.generation_key)
+    # Load data
+    if args.csv:
+        records = load_csv_records(args.csv, verbose=args.verbose)
+    else:
+        records = load_and_merge_data(args.json, args.parquet, args.verbose, generation_key=args.generation_key)
 
     # Sample if requested
     records = sample_data(records, args, args.verbose)
@@ -880,7 +943,8 @@ def main():
     # Filter by categories if specified
     records = filter_by_categories(records, args.categories, args.verbose)
 
-    run_metadata = _extract_run_metadata(args.json)
+    input_path = args.csv if args.csv else args.json
+    run_metadata = _extract_run_metadata(input_path)
     final_output_path = _augment_output_path(args.output, run_metadata)
     if args.verbose and final_output_path != args.output:
         print(f"Augmented output path with run metadata: {final_output_path}")

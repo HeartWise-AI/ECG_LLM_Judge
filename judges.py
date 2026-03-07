@@ -509,15 +509,15 @@ class JSONInterpretationJudge:
         """Evaluate a single field."""
         if isinstance(gt_value, (int, float)) and isinstance(pred_value, (int, float)):
             # Numeric field
-            if field in ["heart_rate", "pulse_rate"]:
+            if field in ["heart_rate", "pulse_rate", "heart_rate_bpm"]:
                 tolerance = TOLERANCES["HR"]
-            elif field in ["pr_interval"]:
+            elif field in ["pr_interval", "pr_interval_ms"]:
                 tolerance = TOLERANCES["PR"]
-            elif field in ["qt_interval"]:
+            elif field in ["qt_interval", "qt_interval_ms"]:
                 tolerance = TOLERANCES["QT"]
-            elif field in ["qtc_interval"]:
+            elif field in ["qtc_interval", "qtc_interval_ms", "qtc_ms"]:
                 tolerance = TOLERANCES["QTC"]
-            elif field in ["lvef"]:
+            elif field in ["lvef", "lvef_percent"]:
                 tolerance = TOLERANCES["LVEF"]
             else:
                 tolerance = 0  # Exact match
@@ -551,14 +551,44 @@ class JSONInterpretationJudge:
                 return 0.0, {"pred": pred_value, "gt": gt_value}
 
         elif isinstance(gt_value, list) and isinstance(pred_value, list):
-            # List field - set comparison
+            # List field - set comparison with F1 partial credit
             pred_set = set(str(x).lower() for x in pred_value)
             gt_set = set(str(x).lower() for x in gt_value)
 
             if _set_eq(pred_set, gt_set, ONTOLOGY):
                 return 1.0, None
-            else:
-                return 0.0, {"pred": pred_value, "gt": gt_value}
+
+            # Partial credit via F1 with ontology-aware matching
+            tp = 0
+            for p in pred_set:
+                for g in gt_set:
+                    if p == g:
+                        tp += 1
+                        break
+                    # Check ontology synonyms
+                    matched = False
+                    for cat, syn_dict in ONTOLOGY.items():
+                        if not isinstance(syn_dict, dict):
+                            continue
+                        for canonical, syns in syn_dict.items():
+                            all_t = [canonical.lower()] + [s.lower() for s in syns]
+                            if p in all_t and g in all_t:
+                                matched = True
+                                break
+                        if matched:
+                            break
+                    if matched:
+                        tp += 1
+                        break
+
+            precision = tp / len(pred_set) if pred_set else 0
+            recall = tp / len(gt_set) if gt_set else 0
+            f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0
+
+            if f1 >= 1.0:
+                return 1.0, None
+            diff = {"pred": pred_value, "gt": gt_value, "f1": round(f1, 3)}
+            return round(f1, 3), diff
 
         else:
             # Type mismatch or other

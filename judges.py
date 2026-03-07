@@ -802,6 +802,7 @@ class InterpretationJudge:
 
     def __init__(self):
         self.client = get_client()
+        self._extraction_cache: Dict[str, List[str]] = {}
 
     def evaluate(self, prediction: Any, ground_truth: Any, **kwargs) -> Verdict:
         """Evaluate interpretation using LLM."""
@@ -811,7 +812,8 @@ class InterpretationJudge:
 Return only a JSON array of strings, where each string is a specific ECG finding using the exact terminology from the ECG patterns list. Be specific about lead locations and types.
 
 Available ECG patterns include:
-- Rhythm: Sinusal, Regular, Monomorph, Afib, Atrial flutter, Ventricular tachycardia, Bradycardia, etc.
+- Rhythm: Sinusal, Sinus tachycardia, Sinus bradycardia, Regular, Monomorph, Afib, Atrial flutter, Ventricular tachycardia, Bradycardia, Atrial tachycardia, Supraventricular tachycardia, Junctional rhythm, etc.
+- Pacing: Ventricular paced, Atrial paced, Dual-chamber paced, LV pacing (use these for any pacemaker findings)
 - Conduction: Left bundle branch block, Right bundle branch block, 1st degree AV block, etc.
 - Chamber: Left ventricular hypertrophy, Right ventricular hypertrophy, Left atrial enlargement, etc.
 - Infarct/Ischemia: ST elevation (anterior - V3-V4), ST elevation (septal - V1-V2), Q wave (inferior - II, III, aVF), etc.
@@ -828,6 +830,12 @@ Output: ["Q wave (inferior - II, III, aVF)"]"""
             pred_findings = self._extract_findings(prediction, system_prompt)
             gt_findings = self._extract_findings(ground_truth, system_prompt)
 
+            if not pred_findings and not gt_findings:
+                return Verdict(
+                    category="interpretation",
+                    score=1.0,
+                    rationale="Both empty – no findings in either (agreement)"
+                )
             if not pred_findings or not gt_findings:
                 return Verdict(
                     category="interpretation",
@@ -889,12 +897,15 @@ Output: ["Q wave (inferior - II, III, aVF)"]"""
             )
 
     def _extract_findings(self, text: str, system_prompt: str) -> List[str]:
-        """Extract findings using LLM."""
+        """Extract findings using LLM with caching and deterministic temperature."""
+        cache_key = str(text).strip()
+        if cache_key in self._extraction_cache:
+            return self._extraction_cache[cache_key]
         try:
-            result = chat_json(system_prompt, {"text": str(text)})
-            if isinstance(result, list):
-                return result
-            return []
+            result = chat_json(system_prompt, {"text": str(text)}, temperature=0.0)
+            findings = result if isinstance(result, list) else []
+            self._extraction_cache[cache_key] = findings
+            return findings
         except Exception as e:
             print(f"Warning: LLM extraction failed: {e}")
             return []
@@ -978,7 +989,7 @@ Return only a JSON object with the classification result."""
     def _classify(self, text: str, system_prompt: str) -> str:
         """Classify text using LLM."""
         try:
-            result = chat_json(system_prompt, {"text": str(text)})
+            result = chat_json(system_prompt, {"text": str(text)}, temperature=0.0)
             return str(result.get("classification", ""))
         except Exception:
             return ""
@@ -1039,7 +1050,7 @@ Return only a JSON array of lead names (e.g., ["V1", "V2", "V3"])."""
     def _extract_leads(self, text: str, system_prompt: str) -> List[str]:
         """Extract leads using LLM."""
         try:
-            result = chat_json(system_prompt, {"text": str(text)})
+            result = chat_json(system_prompt, {"text": str(text)}, temperature=0.0)
             if isinstance(result, list):
                 return result
             return []

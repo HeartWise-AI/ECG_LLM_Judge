@@ -1,6 +1,8 @@
 {
   "rhythm": {
     "Sinusal": ["sinus rhythm", "normal sinus rhythm", "nsr", "sinusal"],
+    "Sinus tachycardia": ["sinus tachycardia", "sinus tachy", "st with sinus tachycardia"],
+    "Sinus bradycardia": ["sinus bradycardia", "sinus brady"],
     "Regular": ["regular rhythm", "regular"],
     "Monomorph": ["monomorph", "monomorphic"],
     "Afib": ["atrial fibrillation", "afib", "a-fib", "af"],
@@ -17,9 +19,10 @@
     "Irregularly irregular": ["irregularly irregular", "irregular rhythm"],
     "Regularly irregular": ["regularly irregular", "regular irregular"],
     "Polymorph": ["polymorph", "polymorphic"],
-    "Ventricular paced": ["ventricular paced", "ventricular pacing"],
-    "Atrial paced": ["atrial paced", "atrial pacing"],
-    "LV pacing": ["lv pacing", "left ventricular pacing"]
+    "Ventricular paced": ["ventricular paced", "ventricular pacing", "ventricular pacemaker", "ventricular paced rhythm"],
+    "Atrial paced": ["atrial paced", "atrial pacing", "atrial pacemaker", "atrial paced rhythm"],
+    "Dual-chamber paced": ["dual-chamber paced", "dual chamber pacemaker", "ddd pacemaker", "av sequential pacing"],
+    "LV pacing": ["lv pacing", "left ventricular pacing", "lv pacemaker"]
   },
   "conduction": {
     "1st degree AV block": ["first degree av block", "1st degree av block", "pr prolongation"],
@@ -90,7 +93,7 @@
   },
   "critical_labels": [
     "Acute MI",
-    "Ventricular tachycardia", 
+    "Ventricular tachycardia",
     "Ventricular Rhythm",
     "Third Degree AV Block",
     "Wolff-Parkinson-White (Pre-excitation syndrome)",

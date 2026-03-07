@@ -439,5 +439,7 @@ def get_category_judge_mapping() -> Dict[str, List[str]]:
         "category_pericarditis": ["classification_judge"],  # Placeholder
         "category_other": ["classification_judge"],  # Placeholder
         "structural_heart_disease": ["classification_judge"],
-        "random_finding_question": ["classification_judge"]
+        "random_finding_question": ["classification_judge"],
+        "classification_hcm": ["classification_judge"],
+        "classification_symptom": ["classification_judge"]
     }

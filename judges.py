@@ -539,11 +539,14 @@ class JSONInterpretationJudge:
             return 0.0, diff_info
 
         elif isinstance(gt_value, str) and isinstance(pred_value, str):
-            # String field - exact match
+            # String field
             if pred_value.lower() == gt_value.lower():
                 return 1.0, None
-            else:
-                return 0.0, {"pred": pred_value, "gt": gt_value}
+            # Partial credit for borderline/pathological confusion (both are "abnormal")
+            abnormal_set = {"borderline", "pathological", "abnormal"}
+            if pred_value.lower() in abnormal_set and gt_value.lower() in abnormal_set:
+                return 0.5, {"pred": pred_value, "gt": gt_value, "partial": "both_abnormal"}
+            return 0.0, {"pred": pred_value, "gt": gt_value}
 
         elif isinstance(gt_value, bool) and isinstance(pred_value, bool):
             # Boolean field

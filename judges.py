@@ -109,7 +109,8 @@ SENTINEL_PATTERN = re.compile(r"<\|[^>\s]*>?")
 
 INTERVAL_PATTERNS = {
     "heart_rate": [
-        re.compile(r"(?:heart rate|hr)\s*(?:[:=]|is)?\s*(\d+(?:\.\d+)?)\s*(?:bpm|beats/min|beats per minute)?", re.IGNORECASE)
+        re.compile(r"(?:heart rate|hr)\s*(?:[:=]|is)?\s*(\d+(?:\.\d+)?)\s*(?:bpm|beats/min|beats per minute)?", re.IGNORECASE),
+        re.compile(r"(\d+(?:\.\d+)?)\s*bpm", re.IGNORECASE),
     ],
     "pulse_rate": [
         re.compile(r"(?:pulse rate|prate)\s*(?:[:=]|is)?\s*(\d+(?:\.\d+)?)\s*(?:bpm|beats per minute)?", re.IGNORECASE)
@@ -563,6 +564,21 @@ class ECGIntervalJudge:
         pred_intervals = _extract_interval_dict(prediction)
         gt_intervals = _extract_interval_dict(ground_truth)
 
+        if not pred_intervals and not gt_intervals:
+            # Neither has intervals — check text equality as fallback
+            pred_text = str(prediction).strip().lower()
+            gt_text = str(ground_truth).strip().lower()
+            if pred_text == gt_text:
+                return Verdict(
+                    category="ecg_interval",
+                    score=1.0,
+                    rationale="No interval values but texts match"
+                )
+            return Verdict(
+                category="ecg_interval",
+                score=0.0,
+                rationale="Missing interval values in both"
+            )
         if not pred_intervals or not gt_intervals:
             return Verdict(
                 category="ecg_interval",
@@ -910,10 +926,15 @@ Output: ["Q wave (inferior - II, III, aVF)"]"""
             print(f"Warning: LLM extraction failed: {e}")
             return []
 
+    @staticmethod
+    def _normalize_term(t: str) -> str:
+        """Normalize whitespace and punctuation for matching."""
+        return re.sub(r"\s+", " ", t.lower().strip())
+
     def _semantic_match(self, pred_term: str, gt_term: str) -> bool:
         """Check if two terms are semantically similar using ontology."""
-        pred_lower = pred_term.lower()
-        gt_lower = gt_term.lower()
+        pred_lower = self._normalize_term(pred_term)
+        gt_lower = self._normalize_term(gt_term)
 
         # Direct match
         if pred_lower == gt_lower:
@@ -925,7 +946,7 @@ Output: ["Q wave (inferior - II, III, aVF)"]"""
                 continue
 
             for canonical, synonyms in terms.items():
-                all_terms = [canonical.lower()] + [s.lower() for s in synonyms]
+                all_terms = [self._normalize_term(canonical)] + [self._normalize_term(s) for s in synonyms]
 
                 if pred_lower in all_terms and gt_lower in all_terms:
                     return True

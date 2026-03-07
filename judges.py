@@ -238,18 +238,26 @@ def _tokenize_text(text: str) -> List[str]:
 
 
 def _extract_binary_label(text: str) -> Tuple[Optional[str], str]:
-    """Extract leading yes/no label and return remaining detail text."""
+    """Extract leading yes/no or abnormal/normal label and return remaining detail text."""
     if not text:
         return None, ""
 
-    match = re.match(r"^(yes|no)\b", text.strip())
+    match = re.match(r"^(yes|no|abnormal|normal)\b", text.strip())
     if not match:
         return None, text
 
     label = match.group(1)
+    # Normalize abnormal/normal to yes/no for comparison
+    if label == "abnormal":
+        label = "yes"
+    elif label == "normal":
+        label = "no"
     detail = text[match.end():]
-    # Strip leading punctuation/whitespace
+    # Strip leading punctuation/whitespace and common boilerplate
     detail = detail.lstrip(" -:;,.\t")
+    detail = re.sub(r"^ecg\s*[;:,]?\s*", "", detail, flags=re.IGNORECASE)
+    detail = re.sub(r"^pathological\s+findings\s*[;:,]?\s*", "", detail, flags=re.IGNORECASE)
+    detail = re.sub(r"^minor\s+findings\s*[;:,]?\s*", "", detail, flags=re.IGNORECASE)
     detail = _strip_sentinel_markers(detail)
     return label, detail.strip()
 

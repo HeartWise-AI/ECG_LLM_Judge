@@ -242,13 +242,13 @@ def _extract_binary_label(text: str) -> Tuple[Optional[str], str]:
     if not text:
         return None, ""
 
-    match = re.match(r"^(yes|no|abnormal|normal)\b", text.strip())
+    match = re.match(r"^(yes|no|abnormal|normal|borderline)\b", text.strip())
     if not match:
         return None, text
 
     label = match.group(1)
-    # Normalize abnormal/normal to yes/no for comparison
-    if label == "abnormal":
+    # Normalize abnormal/normal/borderline to yes/no for comparison
+    if label in ("abnormal", "borderline"):
         label = "yes"
     elif label == "normal":
         label = "no"
@@ -258,6 +258,8 @@ def _extract_binary_label(text: str) -> Tuple[Optional[str], str]:
     detail = re.sub(r"^ecg\s*[;:,]?\s*", "", detail, flags=re.IGNORECASE)
     detail = re.sub(r"^pathological\s+findings\s*[;:,]?\s*", "", detail, flags=re.IGNORECASE)
     detail = re.sub(r"^minor\s+findings\s*[;:,]?\s*", "", detail, flags=re.IGNORECASE)
+    detail = re.sub(r"^borderline\s+abnormalities\s*[;:,]?\s*", "", detail, flags=re.IGNORECASE)
+    detail = re.sub(r"^abnormalities\s*[;:,]?\s*", "", detail, flags=re.IGNORECASE)
     detail = _strip_sentinel_markers(detail)
     return label, detail.strip()
 
@@ -821,9 +823,9 @@ class ClassificationJudge:
 
             return Verdict(
                 category="classification",
-                score=0.0,
+                score=0.3,
                 diffs={"classification": {"pred": prediction, "gt": ground_truth}},
-                rationale="Binary answer match but descriptive findings diverge"
+                rationale="Binary answer correct but descriptive findings diverge"
             )
 
         # Fallback: compare token overlap for non-binary responses
@@ -885,16 +887,27 @@ Output: ["Q wave (inferior - II, III, aVF)"]"""
             gt_findings = self._extract_findings(ground_truth, system_prompt)
 
             if not pred_findings and not gt_findings:
+                # Both empty: use text similarity as fallback
+                from difflib import SequenceMatcher
+                sim = SequenceMatcher(None,
+                                      str(prediction).strip().lower(),
+                                      str(ground_truth).strip().lower()).ratio()
                 return Verdict(
                     category="interpretation",
-                    score=1.0,
-                    rationale="Both empty – no findings in either (agreement)"
+                    score=sim,
+                    rationale=f"Both extractions empty – text similarity fallback ({sim:.3f})"
                 )
             if not pred_findings or not gt_findings:
+                # One side extracted, other didn't: partial credit via text similarity
+                from difflib import SequenceMatcher
+                sim = SequenceMatcher(None,
+                                      str(prediction).strip().lower(),
+                                      str(ground_truth).strip().lower()).ratio()
+                score = sim * 0.5  # Discount since one side failed
                 return Verdict(
                     category="interpretation",
-                    score=0.0,
-                    rationale="Failed to extract findings"
+                    score=score,
+                    rationale=f"Partial extraction failure – text similarity fallback ({sim:.3f} * 0.5)"
                 )
 
             # Calculate F1 score with semantic matching
@@ -961,8 +974,58 @@ Output: ["Q wave (inferior - II, III, aVF)"]"""
             self._extraction_cache[cache_key] = findings
             return findings
         except Exception as e:
-            print(f"Warning: LLM extraction failed: {e}")
-            return []
+            # Fallback: try to extract JSON array from raw response via regex
+            raw = str(e)
+            match = re.search(r"\[.*?\]", raw, re.DOTALL)
+            if match:
+                try:
+                    parsed = json.loads(match.group())
+                    if isinstance(parsed, list):
+                        findings = [str(x) for x in parsed]
+                        self._extraction_cache[cache_key] = findings
+                        return findings
+                except json.JSONDecodeError:
+                    pass
+            # Second fallback: deterministic semicolon-based extraction
+            findings = self._deterministic_extract(str(text).strip())
+            self._extraction_cache[cache_key] = findings
+            return findings
+
+    @staticmethod
+    def _deterministic_extract(text: str) -> List[str]:
+        """Deterministic fallback: extract findings from semicolon-separated ECG text."""
+        findings = []
+        # Strip common prefixes
+        for prefix in ["Yes - ", "No - ", "Abnormal ECG; ", "Normal ECG; ",
+                        "Borderline ECG; ", "Abnormal ECG", "Normal ECG",
+                        "Borderline ECG"]:
+            if text.lower().startswith(prefix.lower()):
+                text = text[len(prefix):].strip()
+                break
+        # Split on semicolons
+        parts = [p.strip() for p in text.split(";") if p.strip()]
+        for part in parts:
+            # Skip pure HR parts
+            if re.match(r"^(?:HR|Heart rate)\s*[:=]?\s*\d", part, re.IGNORECASE):
+                continue
+            # Skip warning/artifact lines
+            if part.startswith("---") or part.startswith("***") or \
+               part.lower().startswith("summary:") or \
+               part.lower().startswith("lead(s) unsuitable") or \
+               "report made without knowing" in part.lower() or \
+               "data quality may affect" in part.lower():
+                continue
+            # Strip HR suffix from rhythm descriptions
+            part = re.sub(r"\s*\(HR:\s*[\d.]+\s*bpm\)\s*$", "", part).strip()
+            # Strip trailing period (e.g. "Sinus rhythm." -> "Sinus rhythm")
+            part = part.rstrip(".")
+            # Skip empty/trivial
+            if not part or part.lower() in ("abnormal ecg", "normal ecg",
+                                             "borderline ecg", "pathological findings",
+                                             "pathological findings:"):
+                continue
+            findings.append(part)
+        return findings
 
     @staticmethod
     def _normalize_term(t: str) -> str:

@@ -112,11 +112,26 @@ class FireworksDeepSeekClient:
             content = content.strip()
             if content.startswith("```json"):
                 content = content[7:]
+            if content.startswith("```"):
+                content = content[3:]
             if content.endswith("```"):
                 content = content[:-3]
             content = content.strip()
 
-            return json.loads(content)
+            try:
+                return json.loads(content)
+            except json.JSONDecodeError:
+                # Fallback: find JSON array or object via regex
+                import re
+                # Try array first
+                arr_match = re.search(r"\[.*\]", content, re.DOTALL)
+                if arr_match:
+                    return json.loads(arr_match.group())
+                # Try object
+                obj_match = re.search(r"\{.*\}", content, re.DOTALL)
+                if obj_match:
+                    return json.loads(obj_match.group())
+                raise
         except (KeyError, IndexError, json.JSONDecodeError) as e:
             raise ValueError(f"Failed to parse JSON response: {e}. Content: {response.get('choices', [{}])[0].get('message', {}).get('content', 'No content')}")
 

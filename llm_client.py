@@ -32,7 +32,7 @@ class FireworksDeepSeekClient:
             raise ValueError("FIREWORKS_API_KEY not found in environment variables")
 
         self.base_url = "https://api.fireworks.ai/inference/v1/chat/completions"
-        self.default_model = "accounts/fireworks/models/llama-v3p3-70b-instruct"
+        self.default_model = os.getenv("JUDGE_MODEL", "accounts/fireworks/models/minimax-m2p5")
 
         self.session = requests.Session()
         self.session.headers.update({

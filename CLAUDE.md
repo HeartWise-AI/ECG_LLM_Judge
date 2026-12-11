@@ -135,3 +135,9 @@ Aggregation uses weighted averaging with configurable weights in `CATEGORY_WEIGH
 - `judge_analysis.json`: Detailed per-example verdicts
 - `judge_analysis_summary.json`: Category-level statistics
 - `judge_analysis_results.csv`: Flat format for analysis (optional)
+
+## HeartWise lab rules and skills
+
+Read and follow AGENTS.md (managed HeartWise rules and Notion skills, including `heartwise-dataset-update`):
+
+@AGENTS.md
